@@ -28,181 +28,150 @@ Google Colab with NVCC Compiler
 13.	Free Device Memory: Finally, free the device memory that was allocated for the matrices.
 ## PROGRAM:
 ```
-!pip install git+https://github.com/andreinechaev/nvcc4jupyter.git
-%load_ext nvcc4jupyter
-
-%%writefile matmul.cu
+%%writefile mat_mul.cu
 #include <stdio.h>
 #include <cuda_runtime.h>
-#include <cuda.h>
 #include <sys/time.h>
 
-#ifndef _COMMON_H
-#define _COMMON_H
-
-#define CHECK(call)                                                            \
-{                                                                              \
-    const cudaError_t error = call;                                            \
-    if (error != cudaSuccess)                                                  \
-    {                                                                          \
-        fprintf(stderr, "Error: %s:%d, ", __FILE__, __LINE__);                 \
-        fprintf(stderr, "code: %d, reason: %s\n", error,                       \
-                cudaGetErrorString(error));                                    \
-        exit(1);                                                               \
-    }                                                                          \
-}
-
-#define CHECK_CUBLAS(call)                                                     \
-{                                                                              \
-    cublasStatus_t err;                                                        \
-    if ((err = (call)) != CUBLAS_STATUS_SUCCESS)                               \
-    {                                                                          \
-        fprintf(stderr, "Got CUBLAS error %d at %s:%d\n", err, __FILE__,       \
-                __LINE__);                                                     \
-        exit(1);                                                               \
-    }                                                                          \
-}
-
-#define CHECK_CURAND(call)                                                     \
-{                                                                              \
-    curandStatus_t err;                                                        \
-    if ((err = (call)) != CURAND_STATUS_SUCCESS)                               \
-    {                                                                          \
-        fprintf(stderr, "Got CURAND error %d at %s:%d\n", err, __FILE__,       \
-                __LINE__);                                                     \
-        exit(1);                                                               \
-    }                                                                          \
-}
-
-#define CHECK_CUFFT(call)                                                      \
-{                                                                              \
-    cufftResult err;                                                           \
-    if ( (err = (call)) != CUFFT_SUCCESS)                                      \
-    {                                                                          \
-        fprintf(stderr, "Got CUFFT error %d at %s:%d\n", err, __FILE__,        \
-                __LINE__);                                                     \
-        exit(1);                                                               \
-    }                                                                          \
-}
-
-#define CHECK_CUSPARSE(call)                                                   \
-{                                                                              \
-    cusparseStatus_t err;                                                      \
-    if ((err = (call)) != CUSPARSE_STATUS_SUCCESS)                             \
-    {                                                                          \
-        fprintf(stderr, "Got error %d at %s:%d\n", err, __FILE__, __LINE__);   \
-        cudaError_t cuda_err = cudaGetLastError();                             \
-        if (cuda_err != cudaSuccess)                                           \
-        {                                                                      \
-            fprintf(stderr, "  CUDA error \"%s\" also detected\n",             \
-                    cudaGetErrorString(cuda_err));                             \
-        }                                                                      \
-        exit(1);                                                               \
-    }                                                                          \
-}
-
-inline double seconds()
-{
-    struct timeval tp;
-    struct timezone tzp;
-    int i = gettimeofday(&tp, &tzp);
-    return ((double)tp.tv_sec + (double)tp.tv_usec * 1.e-6);
-}
-
-#endif // _COMMON_H
 #define SIZE 4
 #define BLOCK_SIZE 2
 
-// Kernel function to perform matrix multiplication
-__global__ void matrixMultiply(int *a, int *b, int *c, int size)
+#define CHECK(call) { \
+    const cudaError_t error = call; \
+    if (error != cudaSuccess) { \
+        fprintf(stderr, "CUDA Error: %s:%d, code: %d, reason: %s\n", \
+                __FILE__, __LINE__, error, cudaGetErrorString(error)); \
+        exit(1); \
+    } \
+}
+
+inline double seconds() {
+    struct timeval tp;
+    gettimeofday(&tp, NULL);
+    return (double)tp.tv_sec + (double)tp.tv_usec * 1e-6;
+}
+
+// -------------------------------
+// CUDA kernel for matrix multiply
+// -------------------------------
+__global__ void matrixMultiply(const int *a, const int *b, int *c, int size)
 {
     int row = blockIdx.y * blockDim.y + threadIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
 
-    int sum = 0;
     if (row < size && col < size)
     {
-    for (int k = 0; k < size; ++k)
-    {
-        sum += a[row * size + k] * b[k * size + col];
-    }
-    c[row * size + col] = sum;
+        int sum = 0;
+        for (int k = 0; k < size; ++k)
+            sum += a[row * size + k] * b[k * size + col];
+        c[row * size + col] = sum;
     }
 }
+
+// -------------------------------
+// Host code
+// -------------------------------
 int main()
 {
-    int a[SIZE][SIZE], b[SIZE][SIZE], c[SIZE][SIZE];
+    int a[SIZE][SIZE], b[SIZE][SIZE];
+    int c_gpu[SIZE][SIZE], c_cpu[SIZE][SIZE];
     int *dev_a, *dev_b, *dev_c;
-    int size = SIZE * SIZE * sizeof(int);
+    int bytes = SIZE * SIZE * sizeof(int);
 
-    // Initialize matrices 'a' and 'b'
+    // Initialize input matrices
     for (int i = 0; i < SIZE; ++i)
-    {
-        for (int j = 0; j < SIZE; ++j)
-        {
+        for (int j = 0; j < SIZE; ++j) {
             a[i][j] = i + j;
             b[i][j] = i - j;
+            c_gpu[i][j] = 0;
+            c_cpu[i][j] = 0;
         }
-    }
 
-    // Allocate memory on the device
-    cudaMalloc((void**)&dev_a, size);
-    cudaMalloc((void**)&dev_b, size);
-    cudaMalloc((void**)&dev_c, size);
-
-    // Copy input matrices from host to device memory
-    cudaMemcpy(dev_a, a, size, cudaMemcpyHostToDevice);
-    cudaMemcpy(dev_b, b, size, cudaMemcpyHostToDevice);
-
-    // Set grid and block sizes
-    dim3 dimGrid(SIZE / BLOCK_SIZE, SIZE / BLOCK_SIZE);
-    dim3 dimBlock(BLOCK_SIZE, BLOCK_SIZE);
-
-    // Start timer
-    struct timeval start, end;
-    gettimeofday(&start, NULL);
-
-    // Launch kernel
-    matrixMultiply<<<dimGrid, dimBlock>>>(dev_a, dev_b, dev_c, SIZE);
-
-    // Copy result matrix from device to host memory
-    cudaMemcpy(c, dev_c, size, cudaMemcpyDeviceToHost);
-
-    // Stop timer
-    gettimeofday(&end, NULL);
-    double elapsed_time = (end.tv_sec - start.tv_sec) + (end.tv_usec - start.tv_usec) / 1000000.0;
-
-// Print the result matrix
-    printf("Result Matrix:\n");
+    // ==============================
+    // Host (CPU) matrix multiplication
+    // ==============================
+    double cpu_start = seconds();
     for (int i = 0; i < SIZE; ++i)
-    {
         for (int j = 0; j < SIZE; ++j)
-        {
-            printf("%d ", c[i][j]);
-        }
+            for (int k = 0; k < SIZE; ++k)
+                c_cpu[i][j] += a[i][k] * b[k][j];
+    double cpu_end = seconds();
+
+    // ==============================
+    // Device (GPU) matrix multiplication
+    // ==============================
+    CHECK(cudaMalloc((void**)&dev_a, bytes));
+    CHECK(cudaMalloc((void**)&dev_b, bytes));
+    CHECK(cudaMalloc((void**)&dev_c, bytes));
+
+    CHECK(cudaMemcpy(dev_a, a, bytes, cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(dev_b, b, bytes, cudaMemcpyHostToDevice));
+
+    dim3 dimBlock(BLOCK_SIZE, BLOCK_SIZE);
+    dim3 dimGrid((SIZE + BLOCK_SIZE - 1) / BLOCK_SIZE,
+                 (SIZE + BLOCK_SIZE - 1) / BLOCK_SIZE);
+
+    // Measure GPU time using CUDA events (accurate GPU timing)
+    cudaEvent_t start, stop;
+    float gpuTime = 0.0f;
+    cudaEventCreate(&start);
+    cudaEventCreate(&stop);
+
+    cudaEventRecord(start, 0);
+    matrixMultiply<<<dimGrid, dimBlock>>>(dev_a, dev_b, dev_c, SIZE);
+    cudaEventRecord(stop, 0);
+    CHECK(cudaDeviceSynchronize());
+    CHECK(cudaGetLastError());
+
+    cudaEventElapsedTime(&gpuTime, start, stop);
+
+    CHECK(cudaMemcpy(c_gpu, dev_c, bytes, cudaMemcpyDeviceToHost));
+
+    // ==============================
+    // Print results
+    // ==============================
+    printf("\nCPU Result Matrix:\n");
+    for (int i = 0; i < SIZE; ++i) {
+        for (int j = 0; j < SIZE; ++j)
+            printf("%4d ", c_cpu[i][j]);
         printf("\n");
     }
 
-    // Print the elapsed time
-    printf("Elapsed Time: %.6f seconds\n", elapsed_time);
+    printf("\nGPU Result Matrix:\n");
+    for (int i = 0; i < SIZE; ++i) {
+        for (int j = 0; j < SIZE; ++j)
+            printf("%4d ", c_gpu[i][j]);
+        printf("\n");
+    }
 
-    // Free device memory
+    // Verify correctness
+    int match = 1;
+    for (int i = 0; i < SIZE && match; ++i)
+        for (int j = 0; j < SIZE; ++j)
+            if (c_cpu[i][j] != c_gpu[i][j]) {
+                match = 0;
+                break;
+            }
+
+    printf("\nVerification: %s\n", match ? "SUCCESS" : "FAIL");
+
+    printf("CPU Time: %.6f seconds\n", cpu_end - cpu_start);
+    printf("GPU Time: %.6f milliseconds\n", gpuTime);
+
+    // Cleanup
     cudaFree(dev_a);
     cudaFree(dev_b);
     cudaFree(dev_c);
+    cudaEventDestroy(start);
+    cudaEventDestroy(stop);
 
     return 0;
 }
-
-
-!nvcc -arch=sm_75 matmul.cu -o matmul
-!nsys profile --stats=true ./matmul
 ```
 
 ## OUTPUT:
-<img width="2350" height="918" alt="exp5 pca" src="https://github.com/user-attachments/assets/b1092b23-5e9b-4ea3-a420-8e3d6a3edec5" />
+<img width="1081" height="400" alt="Screenshot 2026-12-02 084004" src="https://github.com/user-attachments/assets/3926f83e-288a-4ee8-8612-a23b67a65100" />
 
-<img width="1551" height="901" alt="pca exp5 2" src="https://github.com/user-attachments/assets/406590b5-893c-4048-8802-675bd2ae967a" />
 
 ## RESULT:
 Thus the program has been executed by using CUDA to mulptiply two matrices. It is observed that there are variations in host and device elapsed time. Device took 618,945 nstime and host took 0.000619 stime.
